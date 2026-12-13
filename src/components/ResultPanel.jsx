@@ -509,7 +509,7 @@ export function ResultPanel({ lines, question }) {
                 prompt = `你在這裡是易經專家。針對${reqQ}，本卦為「${hexName}」，變爻為「${movingStr}」，請給出一段簡短、專業且具體的易經解析與建議。請直接給出解析，不要包含任何思考過程或 <think> 標籤。`;
             }
             
-            const response = await fetch('/api/gemini', {
+            const response = await fetch('/iching/api/gemini', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ prompt }),

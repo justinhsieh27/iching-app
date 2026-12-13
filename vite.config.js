@@ -5,7 +5,7 @@ function apiPlugin() {
   return {
     name: 'api-plugin',
     configureServer(server) {
-      server.middlewares.use('/api/gemini', (req, res, next) => {
+      server.middlewares.use('/iching/api/gemini', (req, res, next) => {
         if (req.method !== 'POST') {
           next();
           return;
@@ -114,4 +114,5 @@ function apiPlugin() {
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), apiPlugin()],
+  base: '/iching/',
 })
