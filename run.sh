@@ -44,12 +44,15 @@ else
   echo "Warning: lsof is not available; cannot check whether port ${PORT} is already in use."
 fi
 
+echo "Building production bundle..."
+npm run build
+
 echo "Starting I Ching app in the background..."
 echo "Host: ${HOST}"
 echo "Port: ${PORT}"
 echo "Log:  ${LOG_FILE}"
 
-nohup ./node_modules/.bin/vite --host "$HOST" --port "$PORT" --strictPort > "$LOG_FILE" 2>&1 < /dev/null &
+nohup ./node_modules/.bin/vite preview --host "$HOST" --port "$PORT" --strictPort > "$LOG_FILE" 2>&1 < /dev/null &
 APP_PID=$!
 echo "$APP_PID" > "$PID_FILE"
 disown "$APP_PID" 2>/dev/null || true

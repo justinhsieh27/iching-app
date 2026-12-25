@@ -1,24 +1,43 @@
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ControlPanel } from './components/ControlPanel';
 import { GenerationPanel } from './components/GenerationPanel';
 import { ResultPanel } from './components/ResultPanel';
 import { performChange } from './lib/iching';
+import {
+  clearSessionState,
+  DEFAULT_GAME_STATE,
+  loadSessionState,
+  saveSessionState,
+} from './lib/storage';
 
 function App() {
   const { t, i18n } = useTranslation();
+  const [initialSession] = useState(() => loadSessionState());
   // Game State
-  const [gameState, setGameState] = useState({
-    lines: [],          // Array of 0-6 numbers
-    currentStalks: 49,  // Starts at 49 (after Taiji removed)
-    changeCount: 0,     // 0, 1, 2
-    history: []         // Log of steps for debug/display
-  });
-  const [isStarted, setIsStarted] = useState(false);
-  const [question, setQuestion] = useState("");
+  const [gameState, setGameState] = useState(initialSession.gameState);
+  const [isStarted, setIsStarted] = useState(initialSession.isStarted);
+  const [question, setQuestion] = useState(initialSession.question);
+  const [aiResults, setAiResults] = useState(initialSession.aiResults);
+
+  useEffect(() => {
+    saveSessionState({
+      isStarted,
+      question,
+      gameState,
+      aiResults,
+    });
+  }, [isStarted, question, gameState, aiResults]);
 
   const { lines, currentStalks, changeCount } = gameState;
+
+  const handleSaveAiResult = useCallback((cacheKey, text) => {
+    setAiResults((prev) => ({
+      ...prev,
+      [cacheKey]: text,
+    }));
+  }, []);
 
   // Handlers
   const handleSplit = (ratio) => {
@@ -54,14 +73,11 @@ function App() {
   };
 
   const handleReset = () => {
-    setGameState({
-      lines: [],
-      currentStalks: 49,
-      changeCount: 0,
-      history: []
-    });
+    setGameState({ ...DEFAULT_GAME_STATE });
     setIsStarted(false);
     setQuestion("");
+    setAiResults({});
+    clearSessionState();
   };
 
   return (
@@ -134,7 +150,12 @@ function App() {
 
             {/* Bottom Right: Result Panel */}
             <div className="flex-1 shrink-0 lg:min-h-0">
-              <ResultPanel lines={lines} question={question} />
+              <ResultPanel
+                lines={lines}
+                question={question}
+                aiResults={aiResults}
+                onSaveAiResult={handleSaveAiResult}
+              />
             </div>
           </div>
         </main>

@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getHexagramKey } from '../lib/iching';
 import { buildInterpretationPrompt, requestAiInterpretation } from '../lib/ai';
+import { buildAiCacheKey } from '../lib/storage';
 
 import ichingDataZh from '../data/iching_reference.json';
 import ichingDataEn from '../data/iching_reference_en.json';
@@ -460,43 +461,52 @@ const drawReport = (ctx, { lines, question, interpretation, hexKey, aiResult, t,
     return y + 40; // Total height including margin
 };
 
-export function ResultPanel({ lines, question }) {
+export function ResultPanel({ lines, question, aiResults = {}, onSaveAiResult }) {
     const { t, i18n } = useTranslation();
-    const [interpretation, setInterpretation] = useState(null);
-    const [aiResult, setAiResult] = useState('');
-    const [isAiLoading, setIsAiLoading] = useState(false);
+    const [loadingKey, setLoadingKey] = useState(null);
+    const [aiErrorState, setAiErrorState] = useState({ key: null, message: '' });
     const aiRequestRef = useRef(null);
+    const hiddenDuringRequestRef = useRef(false);
+    const pendingRetryKeyRef = useRef(null);
+
     const hexKey = getHexagramKey(lines);
+    const aiCacheKey = useMemo(
+        () => buildAiCacheKey({ language: i18n.language, lines, question }),
+        [i18n.language, lines, question]
+    );
+
+    const interpretation = useMemo(() => {
+        if (lines.length !== 6) return null;
+        const ichingData =
+            i18n.language === 'en'
+                ? (ichingDataEn && Object.keys(ichingDataEn).length > 0 ? ichingDataEn : ichingDataZh)
+                : ichingDataZh;
+        return ichingData[hexKey] || null;
+    }, [lines.length, hexKey, i18n.language]);
+
+    const aiResult = aiResults[aiCacheKey] || '';
+    const isAiLoading = loadingKey === aiCacheKey;
+    const aiError = aiErrorState.key === aiCacheKey ? aiErrorState.message : '';
 
     useEffect(() => {
-        aiRequestRef.current?.abort();
-        setIsAiLoading(false);
-
-        const ichingData = i18n.language === 'en' ? (ichingDataEn && Object.keys(ichingDataEn).length > 0 ? ichingDataEn : ichingDataZh) : ichingDataZh;
-        if (lines.length === 6) {
-            const data = ichingData[hexKey];
-            setInterpretation(data || null);
-            setAiResult('');
-        } else {
-            setInterpretation(null);
-            setAiResult('');
-        }
-    }, [lines, hexKey, i18n.language]);
-
-    useEffect(() => {
-        return () => aiRequestRef.current?.abort();
-    }, []);
+        return () => {
+            aiRequestRef.current?.abort();
+            aiRequestRef.current = null;
+        };
+    }, [aiCacheKey]);
 
     const handleGenerateAI = useCallback(async () => {
         if (!interpretation) return;
-        
+
         aiRequestRef.current?.abort();
         const controller = new AbortController();
         aiRequestRef.current = controller;
+        hiddenDuringRequestRef.current = typeof document !== 'undefined' ? document.hidden : false;
+        pendingRetryKeyRef.current = null;
 
-        setIsAiLoading(true);
-        setAiResult('');
-        
+        setLoadingKey(aiCacheKey);
+        setAiErrorState({ key: aiCacheKey, message: '' });
+
         try {
             const hexName = getFormattedHexName(interpretation, hexKey, i18n, t);
             const movingLines = getMovingLinePositions(lines, interpretation, (line) => t('result.lineFallback', { line }));
@@ -513,25 +523,57 @@ export function ResultPanel({ lines, question }) {
                 signal: controller.signal,
                 emptyResponseMessage: t('result.emptyAiResponse'),
             });
-            setAiResult(aiText);
-
+            onSaveAiResult?.(aiCacheKey, aiText);
         } catch (error) {
             if (error.name === 'AbortError') return;
             console.error("AI Generation Error:", error);
-            setAiResult(t('result.errorFetching', { error: error.message || error }));
+            const wasHidden = hiddenDuringRequestRef.current || (typeof document !== 'undefined' && document.hidden);
+            if (wasHidden) {
+                pendingRetryKeyRef.current = aiCacheKey;
+            }
+            setAiErrorState({
+                key: aiCacheKey,
+                message: t('result.errorFetching', { error: error.message || error }),
+            });
         } finally {
             if (aiRequestRef.current === controller) {
                 aiRequestRef.current = null;
-                setIsAiLoading(false);
+                setLoadingKey((prev) => (prev === aiCacheKey ? null : prev));
             }
         }
-    }, [interpretation, lines, hexKey, question, i18n, t]);
+    }, [interpretation, aiCacheKey, lines, hexKey, question, i18n, t, onSaveAiResult]);
 
     useEffect(() => {
-        if (interpretation && !aiResult && !isAiLoading) {
-            handleGenerateAI();
+        if (interpretation && !aiResult && !aiError && !isAiLoading) {
+            const timerId = window.setTimeout(() => {
+                handleGenerateAI();
+            }, 0);
+            return () => window.clearTimeout(timerId);
         }
-    }, [interpretation, handleGenerateAI, aiResult, isAiLoading]);
+    }, [interpretation, aiResult, aiError, isAiLoading, handleGenerateAI]);
+
+    useEffect(() => {
+        if (typeof document === 'undefined') return undefined;
+
+        const handleVisibilityChange = () => {
+            if (document.hidden) {
+                if (aiRequestRef.current) {
+                    hiddenDuringRequestRef.current = true;
+                }
+            } else if (
+                pendingRetryKeyRef.current === aiCacheKey &&
+                interpretation &&
+                !aiResult &&
+                !isAiLoading
+            ) {
+                pendingRetryKeyRef.current = null;
+                handleGenerateAI();
+            }
+        };
+
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }, [aiCacheKey, interpretation, aiResult, isAiLoading, handleGenerateAI]);
 
     const handleDownloadImage = () => {
         if (!interpretation || !aiResult) return;
@@ -657,9 +699,9 @@ export function ResultPanel({ lines, question }) {
                             )}
                         </div>
                     </div>
-                    {aiResult && (
+                    {(aiResult || aiError) && (
                         <div className="mt-4 p-4 bg-white/90 rounded-lg border border-amber-200/50 text-amber-900 text-sm sm:text-base leading-relaxed whitespace-pre-wrap shadow-inner prose prose-amber">
-                            {aiResult}
+                            {aiResult || aiError}
                         </div>
                     )}
                 </div>
