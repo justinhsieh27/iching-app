@@ -1,118 +1,143 @@
+import process from 'node:process'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-function apiPlugin() {
-  return {
-    name: 'api-plugin',
-    configureServer(server) {
-      server.middlewares.use('/iching/api/gemini', (req, res, next) => {
-        if (req.method !== 'POST') {
-          next();
-          return;
-        }
+const AI_ENDPOINT = '/iching/api/interpret';
+const AI_API_BASE_URL = (process.env.AI_API_BASE_URL || 'http://mac-studio:8000/v1').replace(/\/+$/, '');
+const AI_MODEL = process.env.AI_MODEL || '';
+const AI_API_KEY = process.env.AI_API_KEY || '';
+const MAX_BODY_SIZE = 16 * 1024;
 
-        let body = '';
-        let settled = false;
-        const maxBodySize = 16 * 1024;
+function buildAuthHeaders() {
+  return AI_API_KEY ? { Authorization: `Bearer ${AI_API_KEY}` } : {};
+}
 
-        const sendJson = (statusCode, payload) => {
-          if (settled || res.writableEnded) return;
-          settled = true;
-          res.statusCode = statusCode;
-          res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify(payload));
-        };
+async function resolveModelName() {
+  if (AI_MODEL) return AI_MODEL;
 
-        req.on('aborted', () => {
-          settled = true;
-        });
-
-        req.on('error', err => {
-          console.error("AI API Proxy Request Error:", err);
-          sendJson(400, { error: 'Request stream failed.' });
-        });
-
-        req.on('data', chunk => {
-          body += chunk.toString();
-          if (body.length > maxBodySize) {
-            sendJson(413, { error: 'Prompt is too large.' });
-            req.destroy();
-          }
-        });
-
-        req.on('end', async () => {
-          if (settled) return;
-
-          try {
-            const data = JSON.parse(body || '{}');
-            if (typeof data.prompt !== 'string' || data.prompt.trim().length === 0) {
-              sendJson(400, { error: 'A non-empty prompt is required.' });
-              return;
-            }
-
-            // Dynamically discover the correct model name from Ollama (Qwen 3.5 distill model)
-            let modelName = 'RogerBen/qwen3.5-35b-opus-distill:latest';
-            try {
-              const tagsResponse = await fetch('http://mac-studio:11434/api/tags');
-              if (tagsResponse.ok) {
-                const tagsData = await tagsResponse.json();
-                const matchedModel = tagsData.models?.find(m => 
-                  m.name.toLowerCase().includes('qwen') || 
-                  m.model.toLowerCase().includes('qwen') ||
-                  m.details?.family?.toLowerCase().includes('qwen') ||
-                  m.details?.families?.some(f => f.toLowerCase().includes('qwen'))
-                );
-                if (matchedModel) {
-                  modelName = matchedModel.name;
-                } else if (tagsData.models && tagsData.models.length > 0) {
-                  modelName = tagsData.models[0].name;
-                }
-              }
-            } catch (tagsErr) {
-              console.warn("Failed to dynamically fetch Ollama tags:", tagsErr.message);
-            }
-
-            const ollamaUrl = 'http://mac-studio:11434/api/generate';
-            const response = await fetch(ollamaUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                model: modelName,
-                prompt: data.prompt,
-                stream: false
-              })
-            });
-
-            if (!response.ok) {
-              throw new Error(`Ollama API error: ${response.status} ${response.statusText}`);
-            }
-
-            const ollamaData = await response.json();
-            let aiText = typeof ollamaData.response === 'string' ? ollamaData.response : '';
-
-            if (!aiText) {
-              throw new Error('Empty response from Ollama.');
-            }
-
-            // Strip <think>...</think> tags and content if present
-            aiText = aiText.replace(/<think>[\s\S]*?(?:<\/think>|$)/g, '').trim();
-
-            sendJson(200, { text: aiText });
-          } catch (err) {
-            const message = err instanceof SyntaxError ? 'Invalid JSON request body.' : err.message;
-            console.error("Ollama API Proxy Error:", err);
-            sendJson(err instanceof SyntaxError ? 400 : 500, { error: message });
-          }
-        });
-      });
-
-
+  try {
+    const response = await fetch(`${AI_API_BASE_URL}/models`, {
+      headers: buildAuthHeaders(),
+    });
+    if (response.ok) {
+      const data = await response.json();
+      const firstModelId = Array.isArray(data.data) ? data.data[0]?.id : '';
+      if (firstModelId) return firstModelId;
     }
+  } catch (err) {
+    console.warn('Failed to dynamically fetch models:', err.message);
+  }
+
+  return 'default';
+}
+
+function stripThinkingTags(text) {
+  return text.replace(/<think>[\s\S]*?(?:<\/think>|$)/g, '').trim();
+}
+
+async function requestAiCompletion(prompt) {
+  const model = await resolveModelName();
+  const response = await fetch(`${AI_API_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...buildAuthHeaders(),
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: 'user', content: prompt }],
+      stream: false,
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`AI API error: ${response.status} ${response.statusText}${errText ? ` - ${errText}` : ''}`);
+  }
+
+  const data = await response.json();
+  const firstChoice = data.choices?.[0];
+  const rawText = typeof firstChoice?.message?.content === 'string'
+    ? firstChoice.message.content
+    : (typeof firstChoice?.text === 'string' ? firstChoice.text : '');
+
+  const aiText = stripThinkingTags(rawText);
+  if (!aiText) {
+    throw new Error('Empty response from AI API.');
+  }
+
+  return aiText;
+}
+
+function aiInterpretMiddleware(req, res, next) {
+  if (req.method !== 'POST') {
+    next();
+    return;
+  }
+
+  let body = '';
+  let settled = false;
+
+  const sendJson = (statusCode, payload) => {
+    if (settled || res.writableEnded) return;
+    settled = true;
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(payload));
+  };
+
+  req.on('aborted', () => {
+    settled = true;
+  });
+
+  req.on('error', (err) => {
+    console.error('AI API Proxy Request Error:', err);
+    sendJson(400, { error: 'Request stream failed.' });
+  });
+
+  req.on('data', (chunk) => {
+    body += chunk.toString();
+    if (body.length > MAX_BODY_SIZE) {
+      sendJson(413, { error: 'Prompt is too large.' });
+      req.destroy();
+    }
+  });
+
+  req.on('end', async () => {
+    if (settled) return;
+
+    try {
+      const data = JSON.parse(body || '{}');
+      if (typeof data.prompt !== 'string' || data.prompt.trim().length === 0) {
+        sendJson(400, { error: 'A non-empty prompt is required.' });
+        return;
+      }
+
+      const aiText = await requestAiCompletion(data.prompt);
+      sendJson(200, { text: aiText });
+    } catch (err) {
+      const isJsonError = err instanceof SyntaxError;
+      const message = isJsonError ? 'Invalid JSON request body.' : err.message;
+      console.error('AI API Proxy Error:', err);
+      sendJson(isJsonError ? 400 : 500, { error: message });
+    }
+  });
+}
+
+function aiProxyPlugin() {
+  return {
+    name: 'ai-proxy-plugin',
+    configureServer(server) {
+      server.middlewares.use(AI_ENDPOINT, aiInterpretMiddleware);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(AI_ENDPOINT, aiInterpretMiddleware);
+    },
   };
 }
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), apiPlugin()],
+  plugins: [react(), aiProxyPlugin()],
   base: '/iching/',
 })

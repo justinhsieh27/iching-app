@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getHexagramKey } from '../lib/iching';
+import { buildInterpretationPrompt, requestAiInterpretation } from '../lib/ai';
 
 import ichingDataZh from '../data/iching_reference.json';
 import ichingDataEn from '../data/iching_reference_en.json';
@@ -500,34 +501,19 @@ export function ResultPanel({ lines, question }) {
             const hexName = getFormattedHexName(interpretation, hexKey, i18n, t);
             const movingLines = getMovingLinePositions(lines, interpretation, (line) => t('result.lineFallback', { line }));
             const movingStr = movingLines.length > 0 ? movingLines.join('、') : t('result.noMovingLines');
-            let prompt = '';
-            if (i18n.language === 'en') {
-                const reqQ = question ? `the question "${question}"` : 'this hexagram';
-                prompt = `You are an I Ching expert. Regarding ${reqQ}, the original hexagram is "${hexName}", and the moving lines are "${movingStr}". Please provide a brief, professional, and specific I Ching interpretation and advice in English. Do not output any thinking process or <think> tags, start directly with the interpretation.`;
-            } else {
-                const reqQ = question ? `問題：「${question}」` : '這個卦象';
-                prompt = `你在這裡是易經專家。針對${reqQ}，本卦為「${hexName}」，變爻為「${movingStr}」，請給出一段簡短、專業且具體的易經解析與建議。請直接給出解析，不要包含任何思考過程或 <think> 標籤。`;
-            }
-            
-            const response = await fetch('/iching/api/gemini', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ prompt }),
-                signal: controller.signal
+            const prompt = buildInterpretationPrompt({
+                language: i18n.language,
+                question,
+                hexName,
+                movingStr,
             });
-            
-            if (!response.ok) {
-                const errData = await response.json().catch(() => ({}));
-                throw new Error(errData.error || `HTTP error ${response.status}`);
-            }
-            
-            const data = await response.json();
-            const aiText = typeof data.text === 'string' ? data.text : '';
-            if (!aiText) {
-                throw new Error(t('result.emptyAiResponse'));
-            }
+
+            const aiText = await requestAiInterpretation({
+                prompt,
+                signal: controller.signal,
+                emptyResponseMessage: t('result.emptyAiResponse'),
+            });
             setAiResult(aiText);
-            
 
         } catch (error) {
             if (error.name === 'AbortError') return;
