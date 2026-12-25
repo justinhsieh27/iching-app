@@ -464,6 +464,7 @@ const drawReport = (ctx, { lines, question, interpretation, hexKey, aiResult, t,
 export function ResultPanel({ lines, question, aiResults = {}, onSaveAiResult }) {
     const { t, i18n } = useTranslation();
     const [loadingKey, setLoadingKey] = useState(null);
+    const [streamingState, setStreamingState] = useState({ key: null, text: '' });
     const [aiErrorState, setAiErrorState] = useState({ key: null, message: '' });
     const aiRequestRef = useRef(null);
     const hiddenDuringRequestRef = useRef(false);
@@ -486,6 +487,8 @@ export function ResultPanel({ lines, question, aiResults = {}, onSaveAiResult })
 
     const aiResult = aiResults[aiCacheKey] || '';
     const isAiLoading = loadingKey === aiCacheKey;
+    const streamingText = streamingState.key === aiCacheKey ? streamingState.text : '';
+    const displayedAiText = aiResult || streamingText;
     const aiError = aiErrorState.key === aiCacheKey ? aiErrorState.message : '';
 
     useEffect(() => {
@@ -505,25 +508,44 @@ export function ResultPanel({ lines, question, aiResults = {}, onSaveAiResult })
         pendingRetryKeyRef.current = null;
 
         setLoadingKey(aiCacheKey);
+        setStreamingState({ key: aiCacheKey, text: '' });
         setAiErrorState({ key: aiCacheKey, message: '' });
 
         try {
             const hexName = getFormattedHexName(interpretation, hexKey, i18n, t);
             const movingLines = getMovingLinePositions(lines, interpretation, (line) => t('result.lineFallback', { line }));
             const movingStr = movingLines.length > 0 ? movingLines.join('、') : t('result.noMovingLines');
+            const sourceLines = Array.isArray(interpretation?.lines) ? interpretation.lines : [];
+            const movingLineDetails = [];
+            for (let i = 5; i >= 0; i--) {
+                if (lines[i] === 6 || lines[i] === 9) {
+                    const lineData = sourceLines[i];
+                    if (lineData) {
+                        movingLineDetails.push(`${lineData.position}：${lineData.text}（${lineData.meaning}）`);
+                    }
+                }
+            }
             const prompt = buildInterpretationPrompt({
                 language: i18n.language,
                 question,
                 hexName,
                 movingStr,
+                coreMeaning: interpretation.coreMeaning,
+                movingLineDetails,
             });
 
             const aiText = await requestAiInterpretation({
                 prompt,
                 signal: controller.signal,
                 emptyResponseMessage: t('result.emptyAiResponse'),
+                onDelta: (partialText) => {
+                    if (aiRequestRef.current === controller) {
+                        setStreamingState({ key: aiCacheKey, text: partialText });
+                    }
+                },
             });
             onSaveAiResult?.(aiCacheKey, aiText);
+            setStreamingState({ key: null, text: '' });
         } catch (error) {
             if (error.name === 'AbortError') return;
             console.error("AI Generation Error:", error);
@@ -531,6 +553,7 @@ export function ResultPanel({ lines, question, aiResults = {}, onSaveAiResult })
             if (wasHidden) {
                 pendingRetryKeyRef.current = aiCacheKey;
             }
+            setStreamingState({ key: null, text: '' });
             setAiErrorState({
                 key: aiCacheKey,
                 message: t('result.errorFetching', { error: error.message || error }),
@@ -699,9 +722,12 @@ export function ResultPanel({ lines, question, aiResults = {}, onSaveAiResult })
                             )}
                         </div>
                     </div>
-                    {(aiResult || aiError) && (
+                    {(displayedAiText || aiError) && (
                         <div className="mt-4 p-4 bg-white/90 rounded-lg border border-amber-200/50 text-amber-900 text-sm sm:text-base leading-relaxed whitespace-pre-wrap shadow-inner prose prose-amber">
-                            {aiResult || aiError}
+                            {displayedAiText || aiError}
+                            {isAiLoading && streamingText && (
+                                <span className="inline-block w-1.5 h-4 ml-1 align-middle bg-amber-600 animate-pulse" />
+                            )}
                         </div>
                     )}
                 </div>
